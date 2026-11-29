@@ -290,7 +290,10 @@ class GitRepository:
         if view == "diff":
             return {"diff": output}
         pull_request = json.loads(output)
-        pull_request["reviewComments"] = await self.review_comments(pull_request["url"], number)
+        try:
+            pull_request["reviewComments"] = await self.review_comments(pull_request["url"], number)
+        except (HTTPException, ValueError, KeyError, TypeError):
+            pass
         return pull_request
 
     async def review_comments(self, url, number):
