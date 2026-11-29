@@ -4,6 +4,100 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.18.8] - 2026-11-27
+
+### Changed
+
+- The Sessions list now shows the program running in each terminal, such as `bash`, `vim`, or `sleep`, instead of labeling every terminal "Shell". It shows the program name, not a custom terminal title. Windows terminals and terminals whose program cannot be identified still show "Shell". Requires an updated Open WebUI.
+
+## [0.18.7] - 2026-11-27
+
+### Added
+
+- Added support for the Sessions item in each machine's menu in Open WebUI. It lists your open terminal shells and running commands from all chats on that machine, newest first, and lets you stop them without returning to the original chat. You only see and stop your own sessions. Requires an updated Open WebUI.
+
+### Changed
+
+- Watching the same desktop in multiple tabs or devices no longer makes each viewer wait while another viewer's picture is prepared. Viewers also share recent screen captures instead of repeatedly capturing the same screen.
+- Desktop sharing now shows the remote mouse pointer's actual shape, including text cursors, pointing hands, and resize arrows, on supported Mac, Windows, and Linux desktops. Requires an updated Open WebUI to hide the extra browser pointer.
+- Mac desktops and supported Windows desktops can now update up to 60 times per second and capture new pictures only when the screen changes. Windows requires FFmpeg 7 or newer and one display. If the faster capture cannot start or fails, sharing falls back to basic capture. See the [setup instructions](docs/configuration.md#desktop).
+- Linux X11 desktop sharing can now update up to 60 times per second when cursor capture is available, and skips preparing another picture when the screen has not changed.
+
+### Fixed
+
+- Fixed X11 desktop sharing ending when it could no longer read a mouse cursor left behind by a closed app. That picture is now sent without the cursor instead.
+
+## [0.18.6] - 2026-11-26
+
+### Fixed
+
+- Fixed pasted Korean text, accented letters, and emoji being dropped on shared Wayland desktops by using the remote clipboard when access is allowed. Existing GNOME sharing approvals may need to be renewed with clipboard access enabled; see the [setup instructions](docs/configuration.md#desktop). Without that permission, these characters may still be dropped. Pasting this text replaces the remote clipboard's contents.
+- Added support for Ctrl+Shift+V, or Cmd+Shift+V from a Mac, when pasting into terminals inside the desktop viewer. This lets terminals receive clipboard text instead of treating Ctrl+V as a different command. Requires an updated Open WebUI.
+
+## [0.18.5] - 2026-11-26
+
+### Fixed
+
+- Fixed mouse movement and clicks being ignored outside the top-left quarter of shared GNOME Wayland desktops at 200% display scaling. The mouse can now reach the full screen, including buttons near the right and bottom edges. This corrects the incomplete scaling fix in 0.18.3 and applies to both the desktop viewer and assistant actions.
+
+## [0.18.4] - 2026-11-26
+
+### Changed
+
+- Desktop views that do not use VNC now send separate updates for changed screen areas, so typing or a ticking clock does not resend the space between them. Text sharpens after movement stops. Picture quality drops when the connection cannot keep up and rises again when it recovers.
+- Video playback, scrolling, and moving windows can now use video compression to reduce bandwidth in those desktop views. Requires an updated Open WebUI, HTTPS or localhost, and FFmpeg with libx264. Sharing automatically falls back to still-image updates if video compression is unavailable or fails. See the [setup instructions](docs/configuration.md#desktop).
+- Shared GNOME Wayland desktops now show a sharper picture on displays using scaling, up to 1920 by 1080. The viewer can update up to 60 times per second when the connection keeps up.
+- Trackpad scrolling now follows the size of your gesture instead of treating every small movement as a full mouse-wheel step. Both vertical and horizontal scrolling are supported. Requires an updated Open WebUI.
+
+### Fixed
+
+- Mouse and keyboard input no longer waits for screen capture and image preparation to finish.
+- Fixed desktop sharing reconnecting after an invalid input message, an oversized paste, or a failed mouse or keyboard action. The failed action is skipped while sharing continues. Rapid scrolling is combined into fewer updates to avoid filling the input queue.
+- Removed the second, trailing mouse pointer from shared Wayland desktops. The viewer shows one pointer; assistant screenshots no longer include the host pointer.
+
+## [0.18.3] - 2026-11-26
+
+### Fixed
+
+- Fixed the mouse reaching only the top-left quarter of a shared GNOME Wayland desktop at 200% display scaling. Mouse movement, clicks, and dragging now account for the shared monitor's display scale, including fractional settings such as 125%. This applies to both the desktop viewer and assistant actions. Restart desktop sharing if you change the display scale while connected.
+
+## [0.18.2] - 2026-11-25
+
+### Fixed
+
+- Fixed clicks, drag releases, and scrolling landing at the previous mouse position when controlling a Mac's desktop. This applies to both the desktop viewer and assistant actions.
+- Fixed users losing access to their saved home folders after recreating a multi-user container, including when users reconnect in a different order. Existing folders are matched back to their owners, and interrupted repairs are retried on the next access.
+- Fixed the file browser refusing to list, read, upload, or overwrite files in multi-user home folders on NFS network storage, even when the same files worked in the terminal. Existing folders may take longer to open on first access while ownership is repaired; the storage server must allow those repairs.
+
+## [0.18.1] - 2026-11-25
+
+### Fixed
+
+- Fixed coding-agent chats refusing new messages with "Another agent turn is running in this conversation" for up to an hour after Open WebUI crashes. Once the old agent has been disconnected for at least 10 seconds, sending a new message stops it and starts a new turn. The interrupted reply does not resume automatically; file changes already made by the agent remain.
+- Pull requests now include unresolved comments left on lines of code, with their file and line, so they appear in Activity and reach the agent when you use Address feedback. Comments on code that has since changed show only their file. Requires an updated Open WebUI.
+
+## [0.18.0] - 2026-11-24
+
+### Added
+
+- The assistant in a folder workspace can now read and type in your workspace terminals and view or control your workspace browser tabs from its chats. Terminals and browser tabs remain tied to your user account. Requires an updated Open WebUI.
+- Workspace chats can now find and read skills saved in the project directory, including `.agents/skills`, `.claude/skills`, `.codex/skills`, and `.cptr/skills`. If a project skill has the same name as one in your home directory, the project version takes precedence. Requires an updated Open WebUI.
+
+### Changed
+
+- Updated the remaining package and Docker image descriptions to reflect Open Terminal's role as a remote machine API.
+
+## [0.17.23] - 2026-11-24
+
+### Added
+
+- You can now open the same terminal in multiple windows or devices within the same user account and chat. Each viewer sees the output and can type. The terminal size follows whichever viewer last typed or resized it. A slow viewer can skip older output without holding up the others.
+
+### Changed
+
+- Terminal shells no longer stop five minutes after you disconnect. Builds, development servers, and other programs started in the terminal keep running when you close the browser or lose your connection. Return to the same chat to reconnect. Closing the terminal itself, exiting the shell, or stopping Open Terminal still ends the session.
+- Removed the default limit of 16 terminal shells per server. Administrators can still set a limit with `OPEN_TERMINAL_MAX_SESSIONS`; leave it unset or empty for no limit. Existing numeric limits still apply, and `0` allows no shells.
+
 ## [0.17.22] - 2026-11-22
 
 ### Added

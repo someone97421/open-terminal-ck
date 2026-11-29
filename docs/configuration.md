@@ -164,7 +164,10 @@ sharing indicator. A GNOME VNC/RDP server is not needed.
 From SSH, run as the same OS user: Open Terminal can reach that user's existing
 desktop portal even when `XDG_SESSION_TYPE=tty`. Someone must still be logged in
 to the graphical desktop and approve the initial dialog there. Host mode never starts
-a new desktop as a fallback. Wayland text input sends Unicode key events.
+a new desktop as a fallback. Pasting on Wayland types plain text. Other characters need
+clipboard access, which GNOME offers in the sharing dialog. To add it to an existing
+approval, delete `~/.local/state/open-terminal/desktop-restore-token`, restart Open Terminal,
+and approve sharing again on the desktop. In a terminal, paste such text with Ctrl+Shift+V.
 Host audio captures the logged-in desktop's sound output when you unmute the
 viewer. It does not capture the microphone. Install **FFmpeg** with Opus support
 and ensure `ffmpeg` is on the server's `PATH`, then restart Open Terminal:
@@ -174,6 +177,13 @@ and ensure `ffmpeg` is on the server's `PATH`, then restart Open Terminal:
 | Linux, X11 or Wayland | The current user's PulseAudio/PipeWire output monitor. On Ubuntu/Debian, install `pulseaudio-utils ffmpeg`. Use the existing desktop audio server. |
 | macOS 13+ | ScreenCaptureKit system audio. Allow screen/system audio recording for the app running Open Terminal. FFmpeg can be installed with `brew install ffmpeg`. |
 | Windows | WASAPI loopback on the default output device. Install FFmpeg and run Open Terminal in the logged-in desktop session. No virtual audio driver is needed. |
+
+If that FFmpeg includes libx264, the native (non-VNC) Desktop viewer also uses H.264
+for large screen changes such as video and scrolling. The browser must reach Open WebUI
+over HTTPS or localhost; otherwise, or if either side cannot use H.264, it uses JPEG.
+
+On Windows with one display, FFmpeg 7 or newer also captures the screen faster and shows
+the real cursor. Otherwise a basic capture is used.
 
 The macOS and Windows Python capture bindings install automatically on their
 respective platforms. Capture starts on unmute and stops on mute or disconnect.
