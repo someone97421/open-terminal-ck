@@ -562,6 +562,7 @@ async def get_config():
             "system": ENABLE_SYSTEM_PROMPT,
             "git": shutil.which("git") is not None,
             "events": True,
+            "atomic_upload_rename": True,
             "browser": ENABLE_BROWSER,
             "desktop": ENABLE_DESKTOP and desktop_available(),
             "workspace_isolation": WORKSPACE_ISOLATION,
@@ -1560,6 +1561,19 @@ class UploadParser(MultiPartParser):
 
 
 @app.post(
+    "/files/upload/new",
+    include_in_schema=False,
+    dependencies=[Depends(verify_api_key)],
+)
+async def upload_new_file(
+    http_request: Request,
+    directory: str = Query(..., description="Destination directory for the file."),
+    fs: UserFS = Depends(get_filesystem),
+):
+    return await _save_upload(http_request, directory, fs, rename_on_conflict=True)
+
+
+@app.post(
     "/files/upload",
     include_in_schema=False,
     operation_id="upload_file",
@@ -1575,6 +1589,10 @@ async def upload_file(
     directory: str = Query(..., description="Destination directory for the file."),
     fs: UserFS = Depends(get_filesystem),
 ):
+    return await _save_upload(http_request, directory, fs, rename_on_conflict=False)
+
+
+async def _save_upload(http_request: Request, directory: str, fs: UserFS, *, rename_on_conflict: bool):
     try:
         content_type, _ = parse_options_header(http_request.headers.get("content-type"))
         if content_type == b"multipart/form-data":
@@ -1594,18 +1612,31 @@ async def upload_file(
     except BaseException:
         await form.close()
         raise
-    filename = os.path.basename(file.filename or "upload")
-    directory = fs.resolve_path(directory, cwd=_get_session_cwd(http_request.headers.get("x-session-id"), fs))
-    path = os.path.normpath(os.path.join(directory, filename))
     size = 0
     try:
-        fs._check_path(path)
-        await fs.mkdir(directory)
-        try:
-            previous_mode = os.stat(path).st_mode & 0o777
-        except FileNotFoundError:
-            previous_mode = None
-        temporary = os.path.join(directory, f".open-terminal-upload-{uuid.uuid4().hex}")
+        filename = os.path.basename(file.filename or "upload")
+        directory = fs.resolve_path(directory, cwd=_get_session_cwd(http_request.headers.get("x-session-id"), fs))
+        path = os.path.normpath(os.path.join(directory, filename))
+        storage = directory
+        previous_mode = None
+        if rename_on_conflict:
+            if filename in ("", ".", "..") or "\0" in filename:
+                raise HTTPException(400, "Invalid upload filename")
+            fs._check_path(directory)
+            # Check the resolved parent, including symlink aliases in multi-user mode.
+            storage = os.path.realpath(directory)
+        else:
+            fs._check_path(path)
+        await fs.mkdir(storage)
+        if rename_on_conflict:
+            if os.path.realpath(directory) != storage:
+                raise HTTPException(409, "Upload directory changed")
+        else:
+            try:
+                previous_mode = os.stat(path).st_mode & 0o777
+            except FileNotFoundError:
+                pass
+        temporary = os.path.join(storage, f".open-terminal-upload-{uuid.uuid4().hex}")
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
         os.close(fd)
         try:
@@ -1616,13 +1647,31 @@ async def upload_file(
             if previous_mode is not None:
                 await asyncio.to_thread(os.chmod, temporary, previous_mode)
             await fs._chown(temporary)
-            await asyncio.to_thread(os.replace, temporary, path)
+            if rename_on_conflict:
+                if os.path.realpath(directory) != storage:
+                    raise HTTPException(409, "Upload directory changed")
+                fs._check_path(storage)
+                stem, extension = (filename, "") if filename.startswith(".") else os.path.splitext(filename)
+                candidate = filename
+                suffix = 0
+                while True:
+                    try:
+                        os.link(temporary, os.path.join(storage, candidate), follow_symlinks=False)
+                        path = os.path.join(directory, candidate)
+                        break
+                    except FileExistsError:
+                        suffix += 1
+                        candidate = f"{stem} ({suffix}){extension}"
+            else:
+                await asyncio.to_thread(os.replace, temporary, path)
         finally:
-            if os.path.exists(temporary):
+            try:
                 os.unlink(temporary)
+            except FileNotFoundError:
+                pass
     except PermissionError as exc:
         raise HTTPException(403, str(exc))
-    except OSError as exc:
+    except (OSError, subprocess.CalledProcessError) as exc:
         raise HTTPException(400, str(exc))
     finally:
         await form.close()
