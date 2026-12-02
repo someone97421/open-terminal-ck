@@ -33,7 +33,7 @@ _HOP = {b"host", b"connection", b"keep-alive", b"transfer-encoding", b"upgrade",
 _RUNTIME = ("/usr", "/bin", "/sbin", "/lib", "/lib64")
 _ETC = ("alternatives", "ssl/certs", "ssl/openssl.cnf", "ca-certificates", "fonts", "libreoffice", "ImageMagick-6", "ImageMagick-7", "texmf", "ld.so.cache", "ld.so.conf", "ld.so.conf.d", "nsswitch.conf", "passwd", "group", "hosts", "resolv.conf", "localtime", "timezone")
 _SETTINGS = {
-    "BINARY_MIME_PREFIXES": "BINARY_FILE_MIME_PREFIXES", "ENABLE_TERMINAL": "ENABLE_TERMINAL",
+    "BINARY_MIME_PREFIXES": "BINARY_FILE_MIME_PREFIXES", "READ_MEDIA_MAX_BYTES": "READ_MEDIA_MAX_BYTES", "ENABLE_TERMINAL": "ENABLE_TERMINAL",
     "ENABLE_NOTEBOOKS": "ENABLE_NOTEBOOKS", "ENABLE_SYSTEM_PROMPT": "ENABLE_SYSTEM_PROMPT",
     "SYSTEM_PROMPT": "SYSTEM_PROMPT", "EXECUTE_DESCRIPTION": "EXECUTE_DESCRIPTION",
     "EXECUTE_TIMEOUT": "EXECUTE_TIMEOUT", "MAX_SESSIONS": "MAX_TERMINAL_SESSIONS", "TERM": "TERMINAL_TERM",

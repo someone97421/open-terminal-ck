@@ -32,7 +32,7 @@ from starlette.formparsers import MultiPartParser, MultiPartException, parse_opt
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from open_terminal.dependencies import get_filesystem, matches_api_key, verify_api_key
-from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, CORS_ALLOWED_ORIGINS, ENABLE_BROWSER, ENABLE_DESKTOP, ENABLE_NOTEBOOKS, ENABLE_SYSTEM_PROMPT, ENABLE_TERMINAL, EXECUTE_DESCRIPTION, EXECUTE_TIMEOUT, FILE_BROWSER_ROOT, LOG_DIR, MAX_TERMINAL_SESSIONS, MULTI_USER, OPEN_TERMINAL_INFO, PROCESS_LOG_RETENTION, SESSION_CWD_TTL, SYSTEM_PROMPT, TERMINAL_TERM
+from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, CORS_ALLOWED_ORIGINS, ENABLE_BROWSER, ENABLE_DESKTOP, ENABLE_NOTEBOOKS, ENABLE_SYSTEM_PROMPT, ENABLE_TERMINAL, EXECUTE_DESCRIPTION, EXECUTE_TIMEOUT, FILE_BROWSER_ROOT, LOG_DIR, MAX_TERMINAL_SESSIONS, MULTI_USER, OPEN_TERMINAL_INFO, PROCESS_LOG_RETENTION, READ_MEDIA_MAX_BYTES, SESSION_CWD_TTL, SYSTEM_PROMPT, TERMINAL_TERM
 from open_terminal.env import sanitized_environ
 from open_terminal.env import WORKSPACE_ISOLATION, WORKSPACE_DIR, IMAGE_MAX_EDGE, IMAGE_MAX_BYTES, IMAGE_MAX_PIXELS
 from open_terminal.workspace_context import PROTOCOL as WORKSPACE_CONTEXT_PROTOCOL, PROJECT_PROTOCOL
@@ -50,6 +50,45 @@ from open_terminal.utils.skills import parse_skill_frontmatter
 from open_terminal.skill_packages import router as skill_packages_router, summaries as skill_package_summaries, detail as skill_package_detail
 
 image_gateway = ImageContextGateway(max_edge=IMAGE_MAX_EDGE, max_bytes=IMAGE_MAX_BYTES, max_pixels=IMAGE_MAX_PIXELS)
+
+_MEDIA_EXT_MIME = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/opus",
+    ".flac": "audio/flac",
+    ".aif": "audio/aiff",
+    ".aiff": "audio/aiff",
+    ".weba": "audio/webm",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
+    ".3gp": "video/3gpp",
+    ".flv": "video/x-flv",
+}
+
+
+def _guess_read_mime(target: str) -> str:
+    import mimetypes
+
+    ext = os.path.splitext(target)[1].lower()
+    mime = mimetypes.guess_type(target)[0]
+    if not mime or mime == "application/octet-stream":
+        mime = _MEDIA_EXT_MIME.get(ext) or "application/octet-stream"
+    return mime
+
+
+def _requested_media_capabilities(http_request: Request) -> set[str]:
+    raw = http_request.headers.get("x-model-media-capabilities", "")
+    return {item.strip().lower() for item in raw.split(",") if item.strip()}
 
 
 def _image_file(path: str, mime: str) -> bool:
@@ -883,7 +922,7 @@ async def compare_files(http_request: Request, payload: CompareRequest, fs: User
     "/files/read",
     operation_id="read_file",
     summary="Read a file",
-    description="读取文本或图片。图片始终返回受限 JPEG 预览；可用 crop 指定 EXIF 转正后的像素裁剪区域。展示与下载原图请使用 display_file。",
+    description="读取文本、可解析文档、图片，并在模型开启原生音频/视频能力时直接读取小体积音视频。图片返回受限 JPEG 预览，可用 crop 裁剪。遇到超大媒体或其他二进制文件时返回元信息与处理指引。展示与下载原文件请使用 display_file。",
     dependencies=[Depends(verify_api_key)],
     responses={
         404: {"description": "File not found."},
@@ -910,8 +949,7 @@ async def read_file(
         raise HTTPException(status_code=404, detail="File not found")
 
     fs._check_path(target)
-    import mimetypes
-    mime = mimetypes.guess_type(target)[0] or "application/octet-stream"
+    mime = _guess_read_mime(target)
     if await run_io(_image_file, target, mime):
         cache = fs.resolve_path(os.path.join(fs.home, "cache" if fs.workspace_root else ".cache/open-terminal", "image-context"))
         preview = await run_io(image_gateway.preview_file, target, cache, crop)
@@ -944,9 +982,64 @@ async def read_file(
             return await text_file_response(extracted_path, target, start_line, end_line, False)
         finally:
             os.unlink(extracted_path)
+    file_size = os.path.getsize(target)
+    file_headers = {
+        "X-File-Path": url_quote(target, safe=""),
+        "X-File-Size": str(file_size),
+        "Cache-Control": "no-store",
+    }
+    if mime.startswith(("audio/", "video/")):
+        media_kind = mime.split("/", 1)[0]
+        requested_caps = _requested_media_capabilities(http_request)
+        allowed = media_kind in requested_caps or any(
+            mime.startswith(prefix) for prefix in BINARY_FILE_MIME_PREFIXES
+        )
+        if allowed:
+            if 0 < file_size <= READ_MEDIA_MAX_BYTES:
+                return FileResponse(target, media_type=mime, headers=file_headers)
+            if file_size > READ_MEDIA_MAX_BYTES:
+                return {
+                    "path": target,
+                    "mime_type": mime,
+                    "size": file_size,
+                    "binary": True,
+                    "readable_as_native_media": False,
+                    "reason": "media_too_large",
+                    "max_bytes": READ_MEDIA_MAX_BYTES,
+                    "hint": (
+                        f"该{('音频' if media_kind == 'audio' else '视频')}文件大小 {file_size} 字节，超过单次原生读取上限 "
+                        f"({READ_MEDIA_MAX_BYTES} 字节)。可使用 run_command（如 ffmpeg）压缩降低码率或按时间切片后再调用 read_file 读取，"
+                        "或将该路径直接传给其他工具处理。"
+                    ),
+                }
+        else:
+            return {
+                "path": target,
+                "mime_type": mime,
+                "size": file_size,
+                "binary": True,
+                "readable_as_native_media": False,
+                "reason": "model_capability_disabled",
+                "required_capability": f"native_{media_kind}",
+                "hint": (
+                    f"当前模型未在设置中开启「原生{('音频' if media_kind == 'audio' else '视频')}」能力，"
+                    "无法通过 read_file 直接注入原始媒体流。可使用 run_command 处理该文件，或将此路径直接传给对应自定义工具，"
+                    "或使用 fetch_terminal_file 拉取到主程序侧处理。"
+                ),
+            }
     if any(mime.startswith(prefix) for prefix in BINARY_FILE_MIME_PREFIXES):
-        return FileResponse(target, media_type=mime)
-    raise HTTPException(415, f"Unsupported binary file type: {mime} ({os.path.getsize(target)} bytes)")
+        return FileResponse(target, media_type=mime, headers=file_headers)
+    return {
+        "path": target,
+        "mime_type": mime,
+        "size": file_size,
+        "binary": True,
+        "reason": "unsupported_binary_preview",
+        "hint": (
+            "此文件为二进制格式，无法直接作为纯文本读取。文件真实存在且可访问，请使用 run_command（如 python、ffmpeg、unzip 等）处理，"
+            "或将此路径传给自定义工具 / 使用 fetch_terminal_file 拉取到主程序处理。"
+        ),
+    }
 
 
 @app.get(
@@ -1011,12 +1104,16 @@ async def view_file(
             if pdf:
                 return TemporaryFileResponse(pdf, media_type="application/pdf")
 
-    import mimetypes
-
-    mime, _ = mimetypes.guess_type(target)
-    mime = mime or "application/octet-stream"
+    mime = _guess_read_mime(target)
     fs._check_path(target)
-    return FileResponse(target, media_type=mime)
+    return FileResponse(
+        target,
+        media_type=mime,
+        headers={
+            "X-File-Path": url_quote(target, safe=""),
+            "X-File-Size": str(os.path.getsize(target)),
+        },
+    )
 
 
 @app.get(
