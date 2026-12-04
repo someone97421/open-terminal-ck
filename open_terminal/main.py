@@ -188,11 +188,8 @@ def get_system_prompt() -> str:
         "A command ID or empty output is not proof of success. If the command is still running, "
         "use get_process_status to wait for completion and check exit_code; confirm expected files or output. "
         "After a nonzero exit, inspect the actual error and change the approach rather than repeating it.\n\n"
-        "When delivering files, call display_file for each deliverable. exists=true confirms the file exists; "
-        "in WebUI, displayed=false can mean viewer mode rather than inline display and is not a creation error. "
-        "Do not claim that the client rendered a preview without confirmation. "
-        "Report file creation and presentation separately; do not recreate a confirmed file just to retry its preview. "
-        "Do not invent download links or use sandbox: URLs."
+        "Deliver files with display_file using verified workspace paths; do not invent /mnt/data, sandbox:, or download URLs. "
+        "Confirm files exist before delivering and do not speculate about client preview rendering."
     )
 
     if OPEN_TERMINAL_INFO:
@@ -1093,7 +1090,7 @@ async def view_file(
 
     if preview:
         ext = os.path.splitext(target)[1].lower()
-        if ext in (".docx", ".pptx"):
+        if ext in (".docx", ".pptx", ".doc", ".ppt"):
             try:
                 fs._check_path(target)
                 pdf = await _preview_pdf(target)
