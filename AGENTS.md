@@ -38,7 +38,7 @@
 | 历史文档归档 | `docs/archive/` | 保留社区文档的查阅价值 | 上游更新 `SECURITY.md` / `CHANGELOG.md` 时不要挪回根目录 |
 | 同步追踪记录 | `docs/UPSTREAM_SYNC.md` | 增量同步与暂缓项依据 | 与上游同名文件冲突时以本地记录为准 |
 | 个人流水线与分发 | `.github/workflows/ci.yml`、`README.md`、`pyproject.toml` | 保留个人现有手动检查、DockerHub 发布和本地构建 | 不引入已删除的上游发布工作流，不向上游写入；未经授权不触发任何 CI |
-| 对话与项目工作区隔离 | `open_terminal/workspaces.py`、`workspace_worker.py`、`workspace_context.py`、`dependencies.py`、`utils/fs.py`、`main.py` | 普通账号隔离、同一账号项目多聊天共享文件、管理员跨账号管理、只读依赖共用 | 保留 v1 目录兼容、v2 owner＋project 调度；普通用户要求 user==owner，管理员凭已验签的 admin:true 保留跨账号管理权，目录仍按实际 owner 选择；保留真实 chat 会话身份及 WebUI 按次签名；项目删除需所属账号或管理员的 delete 操作签名，先停进程再清理目录，并保留删除标记阻止旧请求重建；保留整工作进程沙箱与文件接口统一会话 cwd，不退回仅 cwd 隔离 |
+| 对话与项目工作区隔离 | `open_terminal/workspaces.py`、`workspace_worker.py`、`workspace_context.py`、`workspace_snapshot.py`、`dependencies.py`、`utils/fs.py`、`main.py` | 普通账号隔离、同一账号项目多聊天共享文件、管理员跨账号管理、只读依赖共用 | 保留 v1 目录兼容、v2 的真实 chat 与 owner；跨账号管理须由可信后端验签声明管理员，同机整目录导入仅限所属账号。迁移不打断活动进程，在沙箱内复制且不覆盖已有文件；WebUI 提交归属后凭快照清源，源有变化则保留。显式删除停止对应工作进程，保留删除标记、完整工作进程沙箱及文件接口统一 cwd |
 | 模型图片网关 | `open_terminal/utils/image_context.py`、`integrations.py`、`main.py`、`utils/notebooks.py`、`docs/WORKSPACE_IMAGE_CONTEXT.md` | 大图受限预览、原图保留与 OpenWebUI 接入 | 保留所有读图及最终发送校验、图片来源元数据和分类错误，不恢复模型直接读取原图的路径 |
 | 运行入口与可选依赖 | `Dockerfile*`、`pyproject.toml`、`env.py`、`main.py` | 保留 managed 浏览器、原有 CLI、完整默认镜像和 Notebook 能力 | 四种现有镜像显式安装 notebooks extra；START_DIR 不覆盖隔离 cwd，桌面不绕过工作区网关；agents、IPC、personal Chrome、CUDA 暂缓项按同步记录人工复查 |
 

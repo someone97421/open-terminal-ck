@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import logging
 import math
 import os
@@ -10,6 +11,7 @@ import platform
 import secrets
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import time
@@ -24,7 +26,7 @@ from open_terminal.env import (
     WORKSPACE_NETWORK, WORKSPACE_STARTUP_TIMEOUT,
 )
 from open_terminal.dependencies import matches_api_key
-from open_terminal.workspace_context import verify_workspace_context
+from open_terminal.workspace_context import WorkspaceIdentity, verify_workspace_context
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +58,10 @@ class WorkspaceDeletedError(RuntimeError):
     pass
 
 
+class WorkspaceConflictError(RuntimeError):
+    pass
+
+
 def _remove_workspace(path):
     root = os.path.realpath(path)
 
@@ -78,7 +84,7 @@ def _remove_workspace(path):
 
     if os.path.lexists(path):
         if os.path.islink(path) or os.path.realpath(path) != path or os.path.ismount(path):
-            raise RuntimeError("项目工作区路径无效，未删除文件")
+            raise RuntimeError("工作区路径无效，未删除文件")
         shutil.rmtree(path, onerror=onerror)
 
 
@@ -144,6 +150,14 @@ class WorkspaceWorker:
     def socket(self):
         return os.path.join(self.runtime, "worker.sock")
 
+    async def is_idle(self):
+        try:
+            response = await self.client.get("/api/workspace/idle", headers={"Authorization": f"Bearer {self.key}"}, timeout=1)
+            state = response.json() if response.status_code == 200 else None
+            return isinstance(state, dict) and state.get("idle") is True
+        except (httpx.TransportError, ValueError):
+            return False
+
     async def close(self):
         await self.client.aclose()
         await _stop_process(self.process)
@@ -176,6 +190,7 @@ class WorkspaceManager:
         self.starting = {}
         self.waiters = {}
         self.deleting = {}
+        self.maintenance = {}
         self.runtime_paths = []
         for value in WORKSPACE_RUNTIME_PATHS:
             path = Path(value)
@@ -207,28 +222,187 @@ class WorkspaceManager:
 
     def _deletion_marker(self, identity):
         user_hash, scope_hash = identity.directory_parts
+        if identity.scope_type == "chat":
+            return self.root / f".{user_hash}-{scope_hash}.deleted"
         return self.root / user_hash / f".{scope_hash}.deleted"
 
     def _check_deleted(self, identity):
-        if identity.scope_type == "project" and (
-            identity.workspace_key in self.deleting or self._deletion_marker(identity).exists()
-        ):
-            raise WorkspaceDeletedError("项目工作区已删除或正在删除")
+        if identity.workspace_key in self.deleting or self._deletion_marker(identity).exists():
+            raise WorkspaceDeletedError("工作区已删除或正在删除")
+
+    def _check_maintenance(self, key):
+        if key in self.maintenance:
+            raise WorkspaceConflictError("工作区正在复制或清理，请稍后重试")
+
+    def _workspace_path(self, identity):
+        owner, scope = identity.directory_parts
+        parent = self.root / owner
+        workspace = parent / scope
+        for path in (parent, workspace):
+            if path.is_symlink() or (path.exists() and not path.is_dir()):
+                raise RuntimeError("工作区路径无效")
+        if os.path.ismount(workspace):
+            raise RuntimeError("工作区路径不能是挂载点")
+        return workspace
+
+    def _reserve_maintenance(self, keys, operation, *args):
+        # 在管理锁内占用双方；快速请求路径也检查占用，不会重新启动进程。
+        for key in keys:
+            self._check_maintenance(key)
+            worker = self.workers.get(key)
+            if key in self.starting or key in self.deleting or (worker and (worker.active or worker.draining)):
+                raise WorkspaceConflictError("工作区正在使用，请结束当前活动后重试")
+
+        async def run():
+            try:
+                return await operation(keys, *args)
+            finally:
+                for key in keys:
+                    del self.maintenance[key]
+
+        task = asyncio.create_task(run())
+        for key in keys:
+            self.maintenance[key] = task
+        task.add_done_callback(self._consume_task_result)
+        return task
+
+    @staticmethod
+    def _consume_task_result(task):
+        if not task.cancelled():
+            task.exception()
+
+    async def _close_idle_workers(self, keys):
+        workers = [(key, self.workers[key]) for key in keys if key in self.workers]
+        for _, worker in workers:
+            if worker.process.returncode is None and not await worker.is_idle():
+                raise WorkspaceConflictError("工作区有活动请求、终端或后台任务，请结束后重试")
+        for key, worker in workers:
+            await worker.close()
+            del self.workers[key]
+
+    async def delete_chat(self, identity):
+        if identity.snapshot is None:
+            return await self._delete_scope(identity)
+        async with self.lock:
+            workspace = self._workspace_path(identity)
+            task = self._reserve_maintenance((identity.workspace_key,), self._delete_chat, identity, workspace)
+        await asyncio.shield(task)
+
+    async def _delete_chat(self, keys, identity, workspace):
+        await self._close_idle_workers(keys)
+        if identity.snapshot and workspace.exists() and not self._deletion_marker(identity).exists():
+            if await self._snapshot(workspace) != identity.snapshot:
+                raise WorkspaceConflictError("源对话工作区在复制后已变化，已保留原件")
+        self._mark_deleted(identity)
+        await asyncio.to_thread(_remove_workspace, str(workspace))
+
+    def _mark_deleted(self, identity):
+        marker = self._deletion_marker(identity)
+        try:
+            marker.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            if marker.is_symlink() or not marker.is_file():
+                raise RuntimeError("工作区删除标记无效")
+
+    async def import_chat(self, identity):
+        chat = WorkspaceIdentity(identity.user_id, identity.chat_id)
+        promote = identity.operation == "promote-chat"
+        async with self.lock:
+            for endpoint in (chat, identity):
+                self._check_deleted(endpoint)
+                self._check_maintenance(endpoint.workspace_key)
+            source, project = self._workspace_path(chat), self._workspace_path(identity)
+            destination = project if promote else project / f"chat-{source.name}"
+            if not source.exists() and chat.workspace_key not in self.starting:
+                return {"source": str(source), "destination": str(destination), "copied": False}
+            task = self._reserve_maintenance(
+                (chat.workspace_key, identity.workspace_key), self._import_chat, source, project, destination, promote,
+            )
+        return await asyncio.shield(task)
+
+    async def _import_chat(self, keys, source, project, destination, promote):
+        await self._close_idle_workers(keys)
+        mode = "promote" if promote else "import"
+        receipt = project.parent / f".{mode}-{project.name}-{source.name}"
+        published = self._published_snapshot(receipt, destination)
+        if published is not None:
+            path, snapshot = published
+            if await self._snapshot(source) != snapshot:
+                raise WorkspaceConflictError("源对话工作区在上次复制后已变化，已保留原件")
+            return {"source": str(source), "destination": str(path), "copied": True, "snapshot": snapshot}
+
+        if os.path.lexists(destination):
+            if promote:
+                raise WorkspaceConflictError("新项目工作区已存在，未覆盖任何文件")
+            destination = destination.with_name(f"{destination.name}-{secrets.token_hex(8)}")
+
+        stage = Path(tempfile.mkdtemp(prefix=".chat-import-", dir=project.parent))
+        try:
+            payload = stage / "snapshot"
+            snapshot = await self._snapshot(source, stage)
+            if not promote:
+                project.mkdir(mode=0o700, exist_ok=True)
+            if os.path.lexists(destination):
+                raise WorkspaceConflictError("目标目录已存在，未覆盖任何文件")
+            # 先写入暂存目录的 inode，原子改名后即使 HTTP 回执丢失也能识别已发布结果。
+            info = payload.stat()
+            record = stage / "receipt"
+            record.write_text(json.dumps([destination.name, info.st_dev, info.st_ino, snapshot]), encoding="utf-8")
+            record.replace(receipt)
+            # 目标工作区已独占且进程停止，没有会话能在检查与改名之间写入。
+            payload.rename(destination)
+        finally:
+            await asyncio.to_thread(_remove_workspace, str(stage))
+        return {"source": str(source), "destination": str(destination), "copied": True, "snapshot": snapshot}
+
+    @staticmethod
+    def _published_snapshot(receipt, destination):
+        try:
+            name, device, inode, snapshot = json.loads(receipt.read_text(encoding="utf-8"))
+            path = destination.with_name(name)
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == (device, inode):
+            return path, snapshot
+        return None
+
+    async def _snapshot(self, source, stage=None):
+        command = self._sandbox_command(network=False)
+        sandbox_source = "/run/open-terminal-import/source"
+        command += ["--ro-bind", str(source), sandbox_source, "--chdir", "/"]
+        args = [sandbox_source]
+        if stage is not None:
+            sandbox_stage = "/run/open-terminal-import/staging"
+            command += ["--bind", str(stage), sandbox_stage]
+            args.append(f"{sandbox_stage}/snapshot")
+        command += [self._executable(), "-I", "-m", "open_terminal.workspace_snapshot", *args]
+        process = await asyncio.create_subprocess_exec(
+            *command, env={}, start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            stdout, _ = await process.communicate()
+            if process.returncode != 0:
+                raise RuntimeError("工作区快照失败，请检查目录权限、可用空间和符号链接")
+            return stdout.decode("ascii").strip()
+        finally:
+            await _stop_process(process)
 
     async def delete_project(self, identity):
         if identity.scope_type != "project" or (identity.user_id != identity.owner_id and not identity.is_admin):
             raise ValueError("只能由项目所属账号或管理员删除项目工作区")
+        await self._delete_scope(identity)
+
+    async def _delete_scope(self, identity):
         workspace_key = identity.workspace_key
         async with self.lock:
+            self._check_maintenance(workspace_key)
             task = self.deleting.get(workspace_key)
             if task is None:
-                workspace = self._workspace(identity, allow_deleted=True)
-                marker = self._deletion_marker(identity)
-                try:
-                    marker.touch(mode=0o600, exist_ok=False)
-                except FileExistsError:
-                    if marker.is_symlink() or not marker.is_file():
-                        raise RuntimeError("项目删除标记无效")
+                workspace = (str(self._workspace_path(identity)) if identity.scope_type == "chat"
+                             else self._workspace(identity, allow_deleted=True))
+                self._mark_deleted(identity)
                 starting = self.starting.get(workspace_key)
                 if starting and not starting.done():
                     starting.cancel()
@@ -258,9 +432,15 @@ class WorkspaceManager:
                 del self.workers[workspace_key]
         await asyncio.to_thread(_remove_workspace, workspace)
 
-    def _command(self, workspace, runtime):
+    @staticmethod
+    def _executable():
+        if os.path.basename(sys.executable) == "python3-ot":
+            return os.path.join(os.path.dirname(sys.executable), "python3")
+        return sys.executable
+
+    def _sandbox_command(self, *, network):
         command = [shutil.which("bwrap"), "--die-with-parent", "--new-session", "--unshare-all", "--cap-drop", "ALL", "--clearenv"]
-        if WORKSPACE_NETWORK == "shared":
+        if network:
             command.append("--share-net")
         for path in (*_RUNTIME, *self.runtime_paths):
             if os.path.exists(path):
@@ -270,7 +450,11 @@ class WorkspaceManager:
             path = f"/etc/{name}"
             if os.path.exists(path):
                 command += ["--ro-bind", path, path]
-        command += ["--proc", "/proc", "--dev", "/dev", "--dir", "/dev/shm", "--tmpfs", "/tmp", "--tmpfs", "/run", "--bind", runtime, "/run/open-terminal", "--bind", workspace, workspace, "--chdir", workspace]
+        return command + ["--proc", "/proc", "--dev", "/dev", "--dir", "/dev/shm", "--tmpfs", "/tmp", "--tmpfs", "/run"]
+
+    def _command(self, workspace, runtime):
+        command = self._sandbox_command(network=WORKSPACE_NETWORK == "shared")
+        command += ["--bind", runtime, "/run/open-terminal", "--bind", workspace, workspace, "--chdir", workspace]
         return command
 
     def _environment(self, workspace, key):
@@ -297,15 +481,12 @@ class WorkspaceManager:
     async def _evict_idle(self):
         candidates = sorted(self.workers.items(), key=lambda item: item[1].last_used)
         for identity, worker in candidates:
-            if worker.active or worker.draining or identity in self.starting or identity in self.deleting:
+            if (
+                self.workers.get(identity) is not worker or worker.active or worker.draining
+                or identity in self.starting or identity in self.deleting or identity in self.maintenance
+            ):
                 continue
-            try:
-                response = await worker.client.get("/api/workspace/idle", headers={"Authorization": f"Bearer {worker.key}"}, timeout=1)
-                state = response.json() if response.status_code == 200 else None
-                idle = isinstance(state, dict) and state.get("idle") is True
-            except (httpx.TransportError, ValueError):
-                idle = False
-            if idle and not worker.active:
+            if await worker.is_idle() and not worker.active:
                 worker.draining = True
                 await worker.close()
                 del self.workers[identity]
@@ -315,18 +496,23 @@ class WorkspaceManager:
     async def get(self, identity):
         workspace_key = identity.workspace_key
         self._check_deleted(identity)
+        self._check_maintenance(workspace_key)
         worker = self.workers.get(workspace_key)
         if worker and not worker.draining and worker.process.returncode is None:
             worker.active += 1
             return worker
         async with self.lock:
             self._check_deleted(identity)
+            self._check_maintenance(workspace_key)
             worker = self.workers.get(workspace_key)
             if worker and not worker.draining and worker.process.returncode is None:
                 worker.active += 1
                 return worker
             for key, expired in list(self.workers.items()):
-                if expired.process.returncode is not None and key not in self.deleting:
+                if (
+                    self.workers.get(key) is expired and expired.process.returncode is not None
+                    and key not in self.deleting and key not in self.maintenance
+                ):
                     await expired.close()
                     del self.workers[key]
             task = self.starting.get(workspace_key)
@@ -344,6 +530,7 @@ class WorkspaceManager:
                 self._check_deleted(identity)
                 raise
             self._check_deleted(identity)
+            self._check_maintenance(workspace_key)
             if worker.draining:
                 raise WorkspaceDeletedError("项目工作区正在删除")
             worker.active += 1
@@ -381,15 +568,11 @@ class WorkspaceManager:
             runtime = tempfile.mkdtemp(prefix="open-terminal-worker-")
             key = secrets.token_urlsafe(32)
             command = self._command(workspace, runtime)
-            executable = sys.executable
-            if os.path.basename(executable) == "python3-ot":
-                executable = os.path.join(os.path.dirname(executable), "python3")
-            command += [executable, "-I", "-m", "open_terminal.workspace_worker"]
+            command += [self._executable(), "-I", "-m", "open_terminal.workspace_worker"]
             process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env={}, start_new_session=True)
             client = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=os.path.join(runtime, "worker.sock")), base_url="http://workspace", timeout=None, trust_env=False)
             worker = WorkspaceWorker(process, runtime, key, client, last_used=time.monotonic())
             worker.stderr_task = asyncio.create_task(worker.relay_stderr())
-            import json
             try:
                 process.stdin.write(json.dumps(self._environment(workspace, key)).encode() + b"\n")
                 await asyncio.wait_for(process.stdin.drain(), max(0.001, deadline - time.monotonic()))
@@ -450,6 +633,7 @@ class WorkspaceManager:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await asyncio.gather(*list(self.deleting.values()), return_exceptions=True)
+        await asyncio.gather(*set(self.maintenance.values()), return_exceptions=True)
         await asyncio.gather(*(worker.close() for worker in self.workers.values()))
         self.workers.clear()
 
@@ -485,21 +669,35 @@ class WorkspaceGateway:
             else:
                 await JSONResponse({"detail": str(exc)}, status_code=401)(scope, receive, send)
             return
-        deletion_request = kind == "http" and scope["method"] == "DELETE" and scope["path"] == "/api/workspace"
-        if identity.operation is not None or deletion_request:
-            if not deletion_request or identity.operation != "delete":
+        action = (scope["method"], scope["path"]) if kind == "http" else None
+        delete = action == ("DELETE", "/api/workspace")
+        transfer = action == ("POST", "/api/workspace/import-chat")
+        if identity.operation is not None or delete or transfer:
+            operation = identity.operation
+            if not (delete and operation in ("delete", "delete-chat") or transfer and operation in ("import-chat", "promote-chat")):
                 if kind == "websocket":
                     await send({"type": "websocket.close", "code": 1008, "reason": "工作区操作签名不匹配"})
                 else:
                     await JSONResponse({"detail": "工作区操作签名不匹配"}, status_code=403)(scope, receive, send)
                 return
             try:
-                await self.manager.delete_project(identity)
+                if operation == "delete":
+                    await self.manager.delete_project(identity)
+                    result = {"deleted": True, "project_id": identity.scope_id}
+                elif operation == "delete-chat":
+                    await self.manager.delete_chat(identity)
+                    result = {"deleted": True, "chat_id": identity.chat_id}
+                else:
+                    result = await self.manager.import_chat(identity)
+                response = JSONResponse(result)
+            except WorkspaceConflictError as exc:
+                response = JSONResponse({"detail": str(exc)}, status_code=409)
+            except WorkspaceDeletedError as exc:
+                response = JSONResponse({"detail": str(exc)}, status_code=410)
             except (OSError, RuntimeError, ValueError):
-                log.exception("项目工作区删除未完成")
-                await JSONResponse({"detail": "工作区文件清理未完成，请检查 Terminal 日志后重试删除"}, status_code=503)(scope, receive, send)
-                return
-            await JSONResponse({"deleted": True, "project_id": identity.scope_id})(scope, receive, send)
+                log.exception("工作区操作未完成；operation=%s", operation)
+                response = JSONResponse({"detail": "工作区操作未完成，请检查 Terminal 日志后重试"}, status_code=503)
+            await response(scope, receive, send)
             return
         try:
             worker = await self.manager.get(identity)
@@ -508,6 +706,12 @@ class WorkspaceGateway:
                 await send({"type": "websocket.close", "code": 1008, "reason": str(exc)})
             else:
                 await JSONResponse({"detail": str(exc)}, status_code=410)(scope, receive, send)
+            return
+        except WorkspaceConflictError as exc:
+            if kind == "websocket":
+                await send({"type": "websocket.close", "code": 1013, "reason": str(exc)})
+            else:
+                await JSONResponse({"detail": str(exc)}, status_code=409)(scope, receive, send)
             return
         except (OSError, RuntimeError) as exc:
             if kind == "websocket":

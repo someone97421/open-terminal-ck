@@ -35,7 +35,7 @@ from open_terminal.dependencies import get_filesystem, matches_api_key, verify_a
 from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, CORS_ALLOWED_ORIGINS, ENABLE_BROWSER, ENABLE_DESKTOP, ENABLE_NOTEBOOKS, ENABLE_SYSTEM_PROMPT, ENABLE_TERMINAL, EXECUTE_DESCRIPTION, EXECUTE_TIMEOUT, FILE_BROWSER_ROOT, LOG_DIR, MAX_TERMINAL_SESSIONS, MULTI_USER, OPEN_TERMINAL_INFO, PROCESS_LOG_RETENTION, READ_MEDIA_MAX_BYTES, SESSION_CWD_TTL, SYSTEM_PROMPT, TERMINAL_TERM
 from open_terminal.env import sanitized_environ
 from open_terminal.env import WORKSPACE_ISOLATION, WORKSPACE_DIR, IMAGE_MAX_EDGE, IMAGE_MAX_BYTES, IMAGE_MAX_PIXELS
-from open_terminal.workspace_context import PROTOCOL as WORKSPACE_CONTEXT_PROTOCOL, PROJECT_PROTOCOL
+from open_terminal.workspace_context import PROTOCOL as WORKSPACE_CONTEXT_PROTOCOL, PROJECT_PROTOCOL, WORKSPACE_OPERATIONS
 from open_terminal.utils.runner import PipeRunner, ProcessRunner, create_runner, read_pty, write_pty, PtyRunner
 from open_terminal.utils.fs import UserFS, FullFileResponse as FileResponse, TemporaryFileResponse, edit_patch, text_file_response, line_range_offsets
 from open_terminal.utils.limits import (CHUNK_SIZE, NormalizeNullQueryMiddleware, run_io, run_worker)
@@ -603,7 +603,7 @@ async def get_config():
             "workspace_isolation": WORKSPACE_ISOLATION,
             "project_workspaces": WORKSPACE_ISOLATION,
         },
-        **({"workspace_context": {"protocol": WORKSPACE_CONTEXT_PROTOCOL, "version": 1, "protocols": [WORKSPACE_CONTEXT_PROTOCOL, PROJECT_PROTOCOL], "scopes": ["chat", "project"], "operations": ["delete"], "algorithm": "HMAC-SHA256", "max_ttl": 300}} if WORKSPACE_ISOLATION else {}),
+        **({"workspace_context": {"protocol": WORKSPACE_CONTEXT_PROTOCOL, "version": 1, "protocols": [WORKSPACE_CONTEXT_PROTOCOL, PROJECT_PROTOCOL], "scopes": ["chat", "project"], "operations": list(WORKSPACE_OPERATIONS), "algorithm": "HMAC-SHA256", "max_ttl": 300}} if WORKSPACE_ISOLATION else {}),
     }
 
 
@@ -2899,9 +2899,30 @@ if WORKSPACE_ISOLATION:
 
 
 if WORKSPACE_DIR:
+    _workspace_requests = 0
+
+    class WorkspaceRequestTracker:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            global _workspace_requests
+            if scope["type"] not in ("http", "websocket") or (
+                scope["type"] == "http" and scope["method"] == "GET" and scope["path"] == "/api/workspace/idle"
+            ):
+                await self.app(scope, receive, send)
+                return
+            _workspace_requests += 1
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                _workspace_requests -= 1
+
+    app.add_middleware(WorkspaceRequestTracker)
+
     @app.get("/api/workspace/idle", include_in_schema=False, dependencies=[Depends(verify_api_key)])
     async def workspace_idle():
-        busy = any(process.finished_at is None for process in _processes.values())
+        busy = _workspace_requests > 0 or any(process.finished_at is None for process in _processes.values())
         if ENABLE_TERMINAL:
             busy = busy or bool(_terminal_sessions)
         if ENABLE_NOTEBOOKS:

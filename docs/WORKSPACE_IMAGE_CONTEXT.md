@@ -100,7 +100,7 @@ OPEN_TERMINAL_WORKSPACE_RUNTIME_PATHS=/opt/open-terminal-venv:/opt/shared-tools
 **自动识别：** 未认证可读的 `GET /api/config` 中 `features.workspace_isolation` 表示是否开启；开启时另含：
 
 ```json
-{"features":{"workspace_isolation":true,"project_workspaces":true},"workspace_context":{"protocol":"open-terminal/workspace/v1","protocols":["open-terminal/workspace/v1","open-terminal/workspace/v2"],"scopes":["chat","project"],"version":1,"algorithm":"HMAC-SHA256","max_ttl":300}}
+{"features":{"workspace_isolation":true,"project_workspaces":true},"workspace_context":{"protocol":"open-terminal/workspace/v1","protocols":["open-terminal/workspace/v1","open-terminal/workspace/v2"],"scopes":["chat","project"],"operations":["delete","delete-chat","import-chat","promote-chat"],"version":1,"algorithm":"HMAC-SHA256","max_ttl":300}}
 ```
 
 WebUI 的原生 Bearer 终端连接在携带有效聊天身份时统一签名，兼容未开启隔离的终端；项目要求隔离已开启且声明 v2/project 能力。隔离网关接受 v1 与 v2 的有效签名，不会退回共享空间。
@@ -227,6 +227,13 @@ WebUI 获取会话目录和运行提示的默认请求超时为 45 秒，连接�
 删除成功返回 `{"deleted":true,"project_id":"项目 ID"}`，重复删除可再次确认成功；旧请求访问被标记的项目返回 HTTP 410，WebSocket 关闭。清理失败会返回 503 并保留删除标记，允许同一删除请求重试，不能恢复已清理的文件。项目数据目录会移除，仅留工作区外的服务端标记，重启后继续阻止旧签名请求复活目录。
 
 本功能仅完成静态核对，实际 NAS 上的进程中止、只读目录清理、并发删除和失败重试尚未运行验证。
+
+## 独立对话整目录导入与删除
+
+- `POST /api/workspace/import-chat` 只接收 v2 项目签名：`scope_id` 是目标项目 ID，`chat` 是实际源对话 ID，`user` 必须等于 `owner`。`operation=import-chat` 发布到项目内一个服务端命名的子目录；`promote-chat` 则整个发布到尚未建立的新项目根目录。两者都不覆盖，不从请求体读取路径或身份。
+- 成功复制返回 `source`、`destination`（绝对目录）、`copied:true` 和 `snapshot`（不透明的快照断言）；源目录未建立时返回绝对路径及 `copied:false`，不启动 worker 或创建目录，也无需后续删除。文件仅在同机沙箱内复制，安全的相对符号链接保留；不可移植的链接、特殊文件或复制失败不会发布部分快照，也不清源。回执丢失后可重试，已发布且源未变的快照复用原回执。
+- `DELETE /api/workspace` 的 `delete-chat` 操作须用 v2 签名：`scope_type=chat`、`scope_id=chat=实际对话 ID`，`owner` 为实际所有者，调用者是所有者或已签名的管理员。不带快照的显式删除会停止该聊天的工作进程，包括终端和 Notebook，不影响其他聊天。成功返回 `{"deleted":true,"chat_id":...}`，重复请求可确认成功，不为未建立的对话创建目录。
+- **导入后的清源**：仅在 WebUI 数据库提交归属后，将导入回执的 `snapshot` 原样放入 `delete-chat` 的 v2 签名载荷（不是请求体）。网关独占源目录、确认 worker 空闲后重新检查源内容；复制后写入会返回 409 并保留原件，不应退回不带断言的普通删除。源或目标仍有活动请求、shell 或后台任务时返回 409，不结束这些活动。上述互斥以单网关实例管理该卷为前提。
 
 
 ## 路径一致性与图片诊断
