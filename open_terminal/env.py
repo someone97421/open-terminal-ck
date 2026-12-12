@@ -71,15 +71,13 @@ BINARY_FILE_MIME_PREFIXES = [
     if p.strip()
 ]
 
-# Maximum raw file size (in bytes) that read_file will return directly for native audio/video media.
-READ_MEDIA_MAX_BYTES = max(
-    1024 * 1024,
-    int(
-        os.environ.get(
-            "OPEN_TERMINAL_READ_MEDIA_MAX_BYTES",
-            config.get("read_media_max_bytes", 12 * 1024 * 1024),
-        )
-    ),
+# Only explicit settings are forwarded as a deployment cap to workspace workers.
+DEFAULT_READ_MEDIA_MAX_BYTES = 12 * 1024 * 1024
+_read_media_max_bytes = os.environ.get("OPEN_TERMINAL_READ_MEDIA_MAX_BYTES", "").strip() or config.get(
+    "read_media_max_bytes"
+)
+READ_MEDIA_MAX_BYTES = (
+    max(1024 * 1024, int(_read_media_max_bytes)) if _read_media_max_bytes is not None else None
 )
 
 # Leave empty for unlimited.

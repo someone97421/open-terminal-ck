@@ -33,7 +33,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from open_terminal.dependencies import get_filesystem, matches_api_key, verify_api_key
 from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, CORS_ALLOWED_ORIGINS, ENABLE_BROWSER, ENABLE_DESKTOP, ENABLE_NOTEBOOKS, ENABLE_SYSTEM_PROMPT, ENABLE_TERMINAL, EXECUTE_DESCRIPTION, EXECUTE_TIMEOUT, FILE_BROWSER_ROOT, LOG_DIR, MAX_TERMINAL_SESSIONS, MULTI_USER, OPEN_TERMINAL_INFO, PROCESS_LOG_RETENTION, READ_MEDIA_MAX_BYTES, SESSION_CWD_TTL, SYSTEM_PROMPT, TERMINAL_TERM
-from open_terminal.env import sanitized_environ
+from open_terminal.env import DEFAULT_READ_MEDIA_MAX_BYTES, sanitized_environ
 from open_terminal.env import WORKSPACE_ISOLATION, WORKSPACE_DIR, IMAGE_MAX_EDGE, IMAGE_MAX_BYTES, IMAGE_MAX_PIXELS
 from open_terminal.workspace_context import PROTOCOL as WORKSPACE_CONTEXT_PROTOCOL, PROJECT_PROTOCOL, WORKSPACE_OPERATIONS
 from open_terminal.utils.runner import PipeRunner, ProcessRunner, create_runner, read_pty, write_pty, PtyRunner, windows_command_shell
@@ -89,6 +89,19 @@ def _guess_read_mime(target: str) -> str:
 def _requested_media_capabilities(http_request: Request) -> set[str]:
     raw = http_request.headers.get("x-model-media-capabilities", "")
     return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
+def _read_media_max_bytes(http_request: Request, media_kind: str) -> int:
+    raw = http_request.headers.get(f"x-model-{media_kind}-max-bytes", "")
+    requested = 0
+    if raw.isascii() and raw.isdecimal():
+        try:
+            requested = int(raw)
+        except ValueError:
+            pass
+    if requested:
+        return min(requested, READ_MEDIA_MAX_BYTES) if READ_MEDIA_MAX_BYTES is not None else requested
+    return READ_MEDIA_MAX_BYTES if READ_MEDIA_MAX_BYTES is not None else DEFAULT_READ_MEDIA_MAX_BYTES
 
 
 def _image_file(path: str, mime: str) -> bool:
@@ -994,9 +1007,11 @@ async def read_file(
             mime.startswith(prefix) for prefix in BINARY_FILE_MIME_PREFIXES
         )
         if allowed:
-            if 0 < file_size <= READ_MEDIA_MAX_BYTES:
+            max_bytes = _read_media_max_bytes(http_request, media_kind)
+            if 0 < file_size <= max_bytes:
+                file_headers["X-File-Max-Bytes"] = str(max_bytes)
                 return FileResponse(target, media_type=mime, headers=file_headers)
-            if file_size > READ_MEDIA_MAX_BYTES:
+            if file_size > max_bytes:
                 return {
                     "path": target,
                     "mime_type": mime,
@@ -1004,10 +1019,10 @@ async def read_file(
                     "binary": True,
                     "readable_as_native_media": False,
                     "reason": "media_too_large",
-                    "max_bytes": READ_MEDIA_MAX_BYTES,
+                    "max_bytes": max_bytes,
                     "hint": (
                         f"该{('音频' if media_kind == 'audio' else '视频')}文件大小 {file_size} 字节，超过单次原生读取上限 "
-                        f"({READ_MEDIA_MAX_BYTES} 字节)。可使用 run_command（如 ffmpeg）压缩降低码率或按时间切片后再调用 read_file 读取，"
+                        f"({max_bytes} 字节)。可使用 run_command（如 ffmpeg）压缩降低码率或按时间切片后再调用 read_file 读取，"
                         "或将该路径直接传给其他工具处理。"
                     ),
                 }
