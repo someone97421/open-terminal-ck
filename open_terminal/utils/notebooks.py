@@ -16,9 +16,6 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-import nbformat
-from nbclient import NotebookClient
-
 from open_terminal.dependencies import get_filesystem, verify_api_key
 from open_terminal.env import sanitized_environ
 from open_terminal.utils.fs import UserFS
@@ -177,6 +174,8 @@ async def create_session(req: CreateSessionRequest, request: Request, fs: UserFS
 
     # Read and parse the notebook
     content = await fs.read_text(path)
+    import nbformat
+    from nbclient import NotebookClient
 
     try:
         nb = nbformat.reads(content, as_version=4)
@@ -287,6 +286,8 @@ async def execute_cell(
 
     # Save notebook to disk
     try:
+        import nbformat
+
         nb_json = nbformat.writes(nb)
         await fs.write(session.path, nb_json)
     except Exception:

@@ -23,7 +23,7 @@ from starlette.responses import JSONResponse
 
 from open_terminal.env import (
     API_KEY, WORKSPACE_ROOT, WORKSPACE_RUNTIME_PATHS, WORKSPACE_MAX_WORKERS,
-    WORKSPACE_NETWORK, WORKSPACE_STARTUP_TIMEOUT,
+    WORKSPACE_NETWORK, WORKSPACE_STARTUP_TIMEOUT, WORKSPACE_IDLE_TIMEOUT,
 )
 from open_terminal.dependencies import matches_api_key
 from open_terminal.workspace_context import WorkspaceIdentity, verify_workspace_context
@@ -150,9 +150,12 @@ class WorkspaceWorker:
     def socket(self):
         return os.path.join(self.runtime, "worker.sock")
 
-    async def is_idle(self):
+    async def is_idle(self, *, preserve_results=False):
         try:
-            response = await self.client.get("/api/workspace/idle", headers={"Authorization": f"Bearer {self.key}"}, timeout=1)
+            response = await self.client.get(
+                "/api/workspace/idle", params={"preserve_results": preserve_results},
+                headers={"Authorization": f"Bearer {self.key}"}, timeout=1,
+            )
             state = response.json() if response.status_code == 200 else None
             return isinstance(state, dict) and state.get("idle") is True
         except (httpx.TransportError, ValueError):
@@ -179,6 +182,8 @@ class WorkspaceManager:
             raise RuntimeError("工作区网络必须为 isolated/shared，进程上限必须大于零")
         if not math.isfinite(WORKSPACE_STARTUP_TIMEOUT) or WORKSPACE_STARTUP_TIMEOUT <= 0:
             raise RuntimeError("工作区启动等待时间必须是大于零的有限秒数")
+        if not math.isfinite(WORKSPACE_IDLE_TIMEOUT) or WORKSPACE_IDLE_TIMEOUT < 0:
+            raise RuntimeError("工作区空闲回收时间必须是非负有限秒数，0 表示关闭")
         self.root = Path(WORKSPACE_ROOT)
         if not self.root.is_absolute() or self.root == Path("/") or any(self.root == Path(path) or Path(path) in self.root.parents for path in (*_RUNTIME, "/etc", "/run", "/proc", "/dev")):
             raise RuntimeError("工作区根目录必须是独立的绝对路径")
@@ -478,20 +483,58 @@ class WorkspaceManager:
         if not task.cancelled():
             task.exception()
 
+    def _can_evict(self, key, worker, last_used):
+        return (
+            self.workers.get(key) is worker and not worker.active and not worker.draining
+            and key not in self.starting and key not in self.deleting and key not in self.maintenance
+            and worker.last_used == last_used
+        )
+
+    async def _retire(self, key, worker):
+        # 持锁标记，阻止 get 的快速路径复用正在关闭的进程。
+        worker.draining = True
+        closing = asyncio.create_task(worker.close())
+        try:
+            await asyncio.shield(closing)
+        finally:
+            # 分配请求被取消时仍须在释放锁前收尾，不能让同一目录启动第二个进程。
+            try:
+                await closing
+            except BaseException:
+                worker.draining = False
+                raise
+            del self.workers[key]
+
     async def _evict_idle(self):
-        candidates = sorted(self.workers.items(), key=lambda item: item[1].last_used)
-        for identity, worker in candidates:
-            if (
-                self.workers.get(identity) is not worker or worker.active or worker.draining
-                or identity in self.starting or identity in self.deleting or identity in self.maintenance
-            ):
+        for key, worker in sorted(self.workers.items(), key=lambda item: item[1].last_used):
+            last_used = worker.last_used
+            if not self._can_evict(key, worker, last_used) or not await worker.is_idle():
                 continue
-            if await worker.is_idle() and not worker.active:
-                worker.draining = True
-                await worker.close()
-                del self.workers[identity]
+            if self._can_evict(key, worker, last_used):
+                await self._retire(key, worker)
                 return True
         return False
+
+    async def _expire_idle(self):
+        cutoff = time.monotonic() - WORKSPACE_IDLE_TIMEOUT
+        for key, worker in list(self.workers.items()):
+            last_used = worker.last_used
+            exited = worker.process.returncode is not None
+            if (not exited and last_used > cutoff) or not self._can_evict(key, worker, last_used):
+                continue
+            # 空闲探测不占全局锁；期间可能已接入并完成新请求，或被删除、替换。
+            if exited or await worker.is_idle(preserve_results=True):
+                async with self.lock:
+                    if self._can_evict(key, worker, last_used):
+                        await self._retire(key, worker)
+
+    async def reap_idle(self):
+        while True:
+            await asyncio.sleep(min(60, WORKSPACE_IDLE_TIMEOUT))
+            try:
+                await self._expire_idle()
+            except Exception:
+                log.exception("工作区空闲回收失败")
 
     async def get(self, identity):
         workspace_key = identity.workspace_key
@@ -513,8 +556,7 @@ class WorkspaceManager:
                     self.workers.get(key) is expired and expired.process.returncode is not None
                     and key not in self.deleting and key not in self.maintenance
                 ):
-                    await expired.close()
-                    del self.workers[key]
+                    await self._retire(key, expired)
             task = self.starting.get(workspace_key)
             if task is None:
                 if len(set(self.workers) | set(self.starting)) >= WORKSPACE_MAX_WORKERS and not await self._evict_idle():
@@ -563,6 +605,7 @@ class WorkspaceManager:
     async def _start(self, identity, deadline=None):
         deadline = deadline if deadline is not None else time.monotonic() + WORKSPACE_STARTUP_TIMEOUT
         process = client = worker = runtime = None
+        started = time.monotonic()
         try:
             workspace = self._workspace(identity)
             runtime = tempfile.mkdtemp(prefix="open-terminal-worker-")
@@ -570,6 +613,7 @@ class WorkspaceManager:
             command = self._command(workspace, runtime)
             command += [self._executable(), "-I", "-m", "open_terminal.workspace_worker"]
             process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env={}, start_new_session=True)
+            spawned = time.monotonic()
             client = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=os.path.join(runtime, "worker.sock")), base_url="http://workspace", timeout=None, trust_env=False)
             worker = WorkspaceWorker(process, runtime, key, client, last_used=time.monotonic())
             worker.stderr_task = asyncio.create_task(worker.relay_stderr())
@@ -595,6 +639,8 @@ class WorkspaceManager:
                         async with self.lock:
                             self._check_deleted(identity)
                             self.workers[identity.workspace_key] = worker
+                        log.info("工作区启动：准备及创建 %.3fs，就绪等待 %.3fs，当前进程数 %d",
+                                 spawned - started, time.monotonic() - spawned, len(self.workers))
                         return worker
                 except httpx.TransportError:
                     pass
@@ -648,9 +694,13 @@ class WorkspaceGateway:
     async def __call__(self, scope, receive, send):
         kind = scope["type"]
         if kind == "lifespan":
+            reaper = asyncio.create_task(self.manager.reap_idle()) if WORKSPACE_IDLE_TIMEOUT else None
             try:
                 await self.app(scope, receive, send)
             finally:
+                if reaper:
+                    reaper.cancel()
+                    await asyncio.gather(reaper, return_exceptions=True)
                 await self.manager.close()
             return
         if kind not in ("http", "websocket") or (kind == "http" and scope["path"] in _PUBLIC):

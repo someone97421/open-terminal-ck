@@ -613,6 +613,7 @@ async def get_config():
             "git": shutil.which("git") is not None,
             "events": True,
             "atomic_upload_rename": True,
+            "upload_reuse_identical": WORKSPACE_ISOLATION or bool(WORKSPACE_DIR),
             "browser": ENABLE_BROWSER,
             "desktop": ENABLE_DESKTOP and desktop_available(),
             "workspace_isolation": WORKSPACE_ISOLATION,
@@ -1681,8 +1682,10 @@ async def upload_new_file(
     http_request: Request,
     directory: str = Query(..., description="Destination directory for the file."),
     fs: UserFS = Depends(get_filesystem),
+    reuse_identical: bool = False,
 ):
-    return await _save_upload(http_request, directory, fs, rename_on_conflict=True)
+    return await _save_upload(http_request, directory, fs, rename_on_conflict=True,
+                              reuse_identical=bool(WORKSPACE_DIR) and reuse_identical)
 
 
 @app.post(
@@ -1704,7 +1707,41 @@ async def upload_file(
     return await _save_upload(http_request, directory, fs, rename_on_conflict=False)
 
 
-async def _save_upload(http_request: Request, directory: str, fs: UserFS, *, rename_on_conflict: bool):
+def _same_upload(temporary, destination):
+    import stat
+
+    # 仅在 Linux 工作区进程中复核原件，不追踪链接，也不等待管道写入者。
+    try:
+        with os.fdopen(os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as existing:
+            info = os.fstat(existing.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size != os.path.getsize(temporary):
+                return False
+            with open(temporary, "rb") as incoming:
+                while chunk := incoming.read(CHUNK_SIZE):
+                    if existing.read(len(chunk)) != chunk:
+                        return False
+                return not existing.read(1)
+    except OSError:
+        return False
+
+
+def _publish_new_upload(temporary, storage, filename, reuse_identical):
+    stem, extension = (filename, "") if filename.startswith(".") else os.path.splitext(filename)
+    candidate = filename
+    suffix = 0
+    while True:
+        destination = os.path.join(storage, candidate)
+        try:
+            os.link(temporary, destination, follow_symlinks=False)
+            return candidate
+        except FileExistsError:
+            if reuse_identical and _same_upload(temporary, destination):
+                return candidate
+            suffix += 1
+            candidate = f"{stem} ({suffix}){extension}"
+
+
+async def _save_upload(http_request: Request, directory: str, fs: UserFS, *, rename_on_conflict: bool, reuse_identical=False):
     try:
         content_type, _ = parse_options_header(http_request.headers.get("content-type"))
         if content_type == b"multipart/form-data":
@@ -1763,17 +1800,8 @@ async def _save_upload(http_request: Request, directory: str, fs: UserFS, *, ren
                 if os.path.realpath(directory) != storage:
                     raise HTTPException(409, "Upload directory changed")
                 fs._check_path(storage)
-                stem, extension = (filename, "") if filename.startswith(".") else os.path.splitext(filename)
-                candidate = filename
-                suffix = 0
-                while True:
-                    try:
-                        os.link(temporary, os.path.join(storage, candidate), follow_symlinks=False)
-                        path = os.path.join(directory, candidate)
-                        break
-                    except FileExistsError:
-                        suffix += 1
-                        candidate = f"{stem} ({suffix}){extension}"
+                candidate = await asyncio.to_thread(_publish_new_upload, temporary, storage, filename, reuse_identical)
+                path = os.path.join(directory, candidate)
             else:
                 await asyncio.to_thread(os.replace, temporary, path)
         finally:
@@ -2949,8 +2977,13 @@ if WORKSPACE_DIR:
     app.add_middleware(WorkspaceRequestTracker)
 
     @app.get("/api/workspace/idle", include_in_schema=False, dependencies=[Depends(verify_api_key)])
-    async def workspace_idle():
-        busy = _workspace_requests > 0 or any(process.finished_at is None for process in _processes.values())
+    async def workspace_idle(preserve_results: bool = False):
+        # 定时回收不能截短后台任务的结果查询窗口；主动迁移只需判断是否仍在执行。
+        cutoff = time.time() - _EXPIRY_SECONDS
+        busy = _workspace_requests > 0 or any(
+            process.finished_at is None or (preserve_results and process.finished_at >= cutoff)
+            for process in _processes.values()
+        )
         if ENABLE_TERMINAL:
             busy = busy or bool(_terminal_sessions)
         if ENABLE_NOTEBOOKS:
