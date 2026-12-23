@@ -8,12 +8,19 @@
 
 | 项目 | 完整哈希 | 说明 |
 |---|---|---|
-| 最后正式合入 | `a23c902f9e078da2c5792b059ece097eb6ff2856` | 上游正式版 0.18.9 |
-| 最后核对目标 | `a23c902f9e078da2c5792b059ece097eb6ff2856` | 核对时上游 `main` 与 `v0.18.9` 相同 |
-| 本轮合并前 HEAD | `5845f59901c6a88f6ca3d13dcb3ed570668a35c1` | 上游独有 7 个提交，本地独有 26 个提交 |
-| 本轮合并基点 | `1413e9be11677266a400744480dc2e8c0de69916` | 上次正式合入 0.18.8 |
+| 最后正式合入 | `bb4ebff96d1dd9627476f4df1f081ad017de6305` | 上游 main 0.19.4 |
+| 最后核对目标 | `bb4ebff96d1dd9627476f4df1f081ad017de6305` | 2026-12-23 |
+| 本轮合并前 HEAD | `b5253bff6f8f7bc9b5dfc62d788608f85b03e2c8` | 上游独有 17 个提交，本地独有 30 个提交 |
+| 本轮合并基点 | `a23c902f9e078da2c5792b059ece097eb6ff2856` | 上次正式合入 0.18.9 |
 
 0.17.22 合并节点为 `33d1711e7fc89f4c74f898cd5625fd119f14bae6`，0.17.8 合并节点为 `26a90bffd617866847542b08e93db90422229cc7`。两次均已核验双父节点与上游祖先关系。
+
+## 0.19.4 吸收与适配
+
+- GitHub、GitLab、Gitea、Forgejo 账号、提交身份、PR 和 Issue，完整镜像改用官方 gh 源。隔离模式仍由已验签 worker 在工作区 HOME 操作，项目内共享 Git 配置及凭据，不提供宿主机账号入口。修正设备登录等待结束后仍回传旧验证码的问题。
+- 文件搜索支持 `sort=modified`；命令默认等待 300 秒（可配置），`background=true` 立即返回。工具发现改为 `manage_terminal`、`manage_browser`、`manage_desktop`，旧 HTTP 路由保留；终端按用户和真实聊天过滤。桌面修复原地点击等待；非隔离模式有浏览器时默认启动 managed Chrome，保留移动触控模拟。隔离网关和 worker 仍不启用桌面或浏览器。
+- WebUI 的 `X-Machine-*` 仅作为附加上下文，后端仍须发送与签名一致的 `X-User-Id`、`X-Session-Id` 和 `X-Workspace-Context`、`X-Workspace-Signature`。工作区 v1/v2、冷启动、迁移、图片网关、音视频限额及补传逻辑未改动。
+- 暂缓来源 `bb4ebff96d1dd9627476f4df1f081ad017de6305`：`open_terminal/agents/{claude_code,router,sessions}.py` 延续代理暂缓；`open_terminal/{tunnel,cloudflare,owui,cli,main}.py`、`open_terminal/skills/owui/`、`pyproject.toml` 的反向隧道及账号工具注入待 WebUI 和 Terminal 能按签名工作区约束授权、撤销与清理后复查，原 Cloudflare CLI 不变。`open_terminal/browser/{router,chrome,rewrite}.py`、`runtime.js` 暂不删除旧代理浏览接口，待旧客户端退出再复查；不引入 personal Chrome 或跨聊天查找。其余既有暂缓项维持原结论。
 
 ## 0.18.9 吸收与适配
 

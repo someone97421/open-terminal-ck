@@ -450,7 +450,7 @@ class Chrome:
     def ref_node(self, ref):
         node_id = self.refs.get("@" + ref.lstrip("@"))
         if node_id is None:
-            raise ValueError("Unknown or expired element ref. Take a new browser_snapshot.")
+            raise ValueError("Unknown or expired element ref. View the page again.")
         return {"backendNodeId": node_id}
 
     async def ref_position(self, node):
@@ -459,7 +459,7 @@ class Chrome:
         for quad in result.get("quads", []):
             if len(quad) == 8 and max(quad[::2]) > min(quad[::2]) and max(quad[1::2]) > min(quad[1::2]):
                 return sum(quad[::2]) / 4, sum(quad[1::2]) / 4
-        raise ValueError("Element has no visible bounds. Take a new browser_snapshot.")
+        raise ValueError("Element has no visible bounds. View the page again.")
 
     def navigate(self, url):
         url = target_url(url)

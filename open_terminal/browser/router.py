@@ -189,6 +189,14 @@ async def create(
         fs,
         url=body.url,
     )
+    from .chrome import Chrome, find_browser
+
+    if find_browser():
+        try:
+            session.chrome = await Chrome.create(session)
+        except Exception as exc:
+            raise HTTPException(409, str(exc)) from exc
+        session.mode = "chrome"
     sessions[session.id] = session
     if session.owner not in profiles:
         profiles[session.owner] = httpx.AsyncClient(
@@ -556,7 +564,7 @@ async def image(chrome):
 
 
 @router.get(
-    "/tabs", operation_id="browser_tabs", summary="List the user's open Browser tabs", dependencies=[Depends(verify_api_key)]
+    "/tabs", include_in_schema=False, dependencies=[Depends(verify_api_key)]
 )
 async def tabs(request: Request):
     """List this user's open browser tabs in this chat, including their session IDs,
@@ -587,7 +595,7 @@ async def tabs(request: Request):
 
 @router.get(
     "/snapshot",
-    operation_id="browser_snapshot",
+    include_in_schema=False,
     dependencies=[Depends(verify_api_key)],
     summary="Read the current Browser tab",
 )
@@ -604,7 +612,7 @@ async def snapshot(
 
 @router.get(
     "/screenshot",
-    operation_id="browser_screenshot",
+    include_in_schema=False,
     dependencies=[Depends(verify_api_key)],
     summary="Capture a Browser tab image",
 )
@@ -641,7 +649,7 @@ class Action(BaseModel):
     action: ActionType
     ref: str | None = Field(
         default=None, pattern=r"^@?e[0-9]+$", max_length=64,
-        description="Element ref from browser_snapshot, e.g. @e1",
+        description="Element ref from view, e.g. @e1",
     )
     x: int | None = Field(default=None, ge=0, le=16384)
     y: int | None = Field(default=None, ge=0, le=16384)
@@ -850,7 +858,7 @@ async def perform_action(chrome, body):
 
 @router.post(
     "/action",
-    operation_id="browser_action",
+    include_in_schema=False,
     dependencies=[Depends(verify_api_key)],
     summary="Interact with the user's Browser tab",
 )
@@ -895,3 +903,44 @@ async def action(request: Request, body: ActionRequest):
                     "error": exc.detail if isinstance(exc, HTTPException) else str(exc),
                 },
             ) from exc
+
+
+class ManageBrowserRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    method: Literal["view", "screenshot", "create", "update", "delete"]
+    session_id: str | None = Field(default=None, max_length=128)
+    url: str | None = Field(default=None, max_length=16384)
+    actions: list[Action] | None = Field(default=None, max_length=50)
+
+
+@router.post("/manage", operation_id="manage_browser", dependencies=[Depends(verify_api_key)])
+async def manage_browser(request: Request, body: ManageBrowserRequest, fs: UserFS = Depends(get_filesystem)):
+    """Manage this chat's shared Chrome tabs. View lists tabs and reads the page with element refs.
+    Create opens a URL; update runs actions in order; screenshot returns a PNG for coordinates.
+    Delete requires a session_id. Other operations default to the active or last-used tab.
+    """
+    if body.method == "create":
+        session = sessions[(await create(request, CreateSession(url=body.url or ""), fs))["id"]]
+        if not session.chrome:
+            await remove(session)
+            raise HTTPException(409, "Chrome or Chromium is required")
+        await update(request, session.id, UpdateSession(active=True))
+        async with browser_page(request, session.id) as chrome:
+            if chrome.navigation:
+                await chrome.navigation
+            page = await chrome.snapshot()
+            return {**page, "error": chrome.error} if chrome.error else page
+    if body.method == "delete":
+        if not body.session_id:
+            raise HTTPException(400, "Delete requires a session_id")
+        return await close(request, body.session_id)
+    if body.method == "update":
+        if not body.actions:
+            raise HTTPException(400, "Update requires actions")
+        return await action(request, ActionRequest(session_id=body.session_id, actions=body.actions))
+    if body.method == "screenshot":
+        return await screenshot(request, body.session_id)
+    opened = (await tabs(request))["tabs"]
+    if not opened:
+        return {"tabs": []}
+    return {"tabs": opened, **await snapshot(request, body.session_id)}

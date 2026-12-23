@@ -4,6 +4,64 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.19.4] - 2026-12-17
+
+### Added
+
+- File search can now show the newest edits first. With an updated Open WebUI, the Files section on a folder's Overview lists the ten most recently changed files in that folder and its subfolders. It shows where each file lives and skips hidden files and files Git ignores.
+- In an updated Open WebUI, go to the machine's **Settings → Git accounts → Commit as** to set the default name and email for new Git commits. If you're signed in to GitHub, empty fields suggest your GitHub name and a GitHub address that keeps your personal email private. Review the details and click **Save** to use them on that machine.
+
+## [0.19.3] - 2026-12-15
+
+### Added
+
+- Assistants can now open a website or start a terminal without asking you to open a tab first. With an updated Open WebUI, you can watch and interact with the same page or terminal beside the chat. You can also ask the assistant to show the machine's Desktop there.
+- If you have several terminals open, the assistant can check what's running in each one and send input to a specific terminal. It can also close a Browser tab or end a terminal session. Ending a session stops the programs running in it.
+
+### Changed
+
+- Browser tabs now open directly in Chrome or Chromium. Proxy mode has been removed. The slim, Alpine, and OpenShift Docker images no longer offer Browser tabs by default. The full, agents, and CUDA images already include Chromium.
+- The eight previous Browser, Terminal, and Desktop tools have been replaced by `manage_browser`, `manage_terminal`, and `manage_desktop`. If Open WebUI reports “Not Found” after upgrading, save the machine settings again or restart Open WebUI to refresh its tool list. Other apps that call the old tools need to switch to the new ones.
+
+### Fixed
+
+- Fixed a 10-second pause followed by an error when the assistant clicked, scrolled, or dragged on a Linux desktop with the pointer already in position. The assistant can now click the same spot twice without moving the pointer away first.
+
+## [0.19.2] - 2026-12-14
+
+### Changed
+
+- When the assistant runs a command in Open WebUI, it now gets the output as soon as the command finishes. Quick tasks like searching files no longer trigger a second reply when they finish.
+- By default, Open Terminal waits up to five minutes for a result. If the command takes longer, it keeps running in the background and Open Terminal returns a command ID so you can check on it later. For a server or a program that watches for file changes, set `background` to `true` to get the ID right away.
+
+## [0.19.1] - 2026-12-11
+
+### Added
+
+- Added GitLab, Gitea, and Forgejo support to Open WebUI's Git panel. Browse and search pull requests, read changed files and review comments, check build results, switch to a request's branch, create requests, approve them, and merge them. GitLab merge requests use the project's merge settings; requesting changes on GitLab is not supported yet.
+- Added issues for GitLab, Gitea, and Forgejo in the Git panel. Search and read issues and their comments, create and edit issues, reply, close them, or reopen them.
+- Added sign-in and sign-out from the machine's Settings → Git accounts in Open WebUI. GitHub supports a one-time browser code or an access token; GitLab, Gitea, and Forgejo use access tokens. You can sign in before cloning a private repository. Sign-ins are saved on the machine and reused across repositories, including HTTPS clone, pull, and push.
+- Added recognition of self-hosted GitLab, Gitea, and Forgejo servers, plus GitHub Enterprise, so you can add your own server in Git accounts and sign in there. See the [Git host setup instructions](docs/configuration.md#git-hosts).
+
+### Changed
+
+- The full, agents, and CUDA Docker images now install GitHub CLI from GitHub's own packages instead of Debian's older version. This restores details such as why a GitHub issue was closed.
+
+### Fixed
+
+- Fixed GitHub sign-in failing to show the one-time code with GitHub CLI 2.106.1. Both the old and new code formats are now recognized.
+- Fixed the GitHub Issues list failing to load on machines with older GitHub CLI versions. Issues now load even when that version cannot report why an issue was closed.
+
+## [0.19.0] - 2026-12-07
+
+### Added
+
+- Added the `owui` command so programs on a connected machine can use Open WebUI as the user who started them. Requires Open WebUI 0.14.0 or later and an active connection from it. Coding agents and commands started by Open WebUI receive this access automatically, as do newly opened terminal tabs on single-user Linux and Mac setups. Windows and multi-user terminal tabs are not supported yet.
+- Use `owui files` to list project files, saved-chat attachments, and knowledge-base files, download them to the machine, read their extracted text, or upload files back to Open WebUI. Use `owui knowledge search` to find passages in a project's knowledge bases.
+- Use `owui tools` to list and call Open WebUI tools and connectors you can access. Use `owui skills` to list workspace skills and download their instructions and supporting files. Coding agents also get an `owui` skill explaining how to use these commands.
+- Use `owui tasks` to list and read tasks, change their status, priority, or title, and add progress comments. In a project folder, the task list defaults to that folder.
+- Coding agents can now use Open WebUI's tools and connectors while working on the machine. Claude Code, Codex, and compatible ACP agents receive chat tools directly; all coding agents can call tools through `owui`. Requires Open WebUI 0.14.0 or later. Directly connected tools follow the chat's settings; `owui` can access tools available to your user account.
+
 ## [0.18.9] - 2026-11-29
 
 ### Added
